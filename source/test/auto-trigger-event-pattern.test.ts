@@ -15,13 +15,14 @@ const EVENT_PATTERN_MAX_CHARACTERS = 2048;
 interface AutoTriggerBranch {
   ProductArn?: { suffix?: string; 'anything-but'?: { suffix: string[] } }[];
   Resources?: { Type: string[] };
+  metadata?: { product: { name?: string[] } };
 }
 
 interface AutoTriggerEventPattern {
   detail: { findings: { $or: AutoTriggerBranch[] } };
 }
 
-function synthesizeAutoTriggerEventPattern(): AutoTriggerEventPattern {
+function synthesizeAutoTriggerTemplate(): Template {
   const app = new App();
   const stack = new Stack(app, 'AutoTriggerTestStack');
   new Trigger(stack, 'FindingEventsTrigger', {
@@ -29,9 +30,17 @@ function synthesizeAutoTriggerEventPattern(): AutoTriggerEventPattern {
     solutionTMN: 'automated-security-response-on-aws',
     solutionId: 'SO0111',
   });
-  const rules = Template.fromStack(stack).findResources('AWS::Events::Rule');
+  return Template.fromStack(stack);
+}
+
+function synthesizeAutoTriggerEventPattern(includeInspector = true): AutoTriggerEventPattern {
+  const template = synthesizeAutoTriggerTemplate();
+  const rules = template.findResources('AWS::Events::Rule');
   const [rule] = Object.values(rules);
-  return rule.Properties.EventPattern;
+  const pattern = rule.Properties.EventPattern;
+  const [condition, enabled, disabled] = pattern.detail.findings.$or['Fn::If'];
+  expect(condition).toBe('InspectorIntakeEnabled');
+  return { ...pattern, detail: { findings: { $or: includeInspector ? enabled : disabled } } };
 }
 
 function securityHubProductArnPrefix(): { prefix: { 'Fn::Join': unknown[] } } {
@@ -104,6 +113,28 @@ test('AutoTrigger admits only the finding shapes and resource types the Pre-Proc
       resources: { type: ['AwsS3Object', 'AWS::S3::Object'] },
     },
   ]);
+});
+
+test('Inspector intake defaults to enabled and can be disabled in both finding formats', () => {
+  const template = synthesizeAutoTriggerTemplate().toJSON();
+  expect(template.Parameters.EnableInspectorIntake).toEqual(
+    expect.objectContaining({ Type: 'String', Default: 'yes', AllowedValues: ['yes', 'no'] }),
+  );
+  expect(template.Conditions.InspectorIntakeEnabled).toEqual({
+    'Fn::Equals': [{ Ref: 'EnableInspectorIntake' }, 'yes'],
+  });
+
+  const enabled = synthesizeAutoTriggerEventPattern().detail.findings.$or;
+  const disabled = synthesizeAutoTriggerEventPattern(false).detail.findings.$or;
+  const inspectorAsff = enabled.find((branch) =>
+    branch.ProductArn?.some((matcher) => matcher.suffix === '::product/aws/inspector'),
+  );
+  const inspectorOcsf = enabled.find((branch) => branch.metadata?.product.name?.includes('Inspector'));
+
+  expect(inspectorAsff).toBeDefined();
+  expect(inspectorOcsf).toBeDefined();
+  expect(disabled).toEqual(enabled.filter((branch) => branch !== inspectorAsff && branch !== inspectorOcsf));
+  expect(disabled[0].ProductArn?.[0]?.['anything-but']?.suffix).toContain('::product/aws/inspector');
 });
 
 test.each(Object.entries(REMEDIATION_SUPPORTED_RESOURCE_TYPES))(

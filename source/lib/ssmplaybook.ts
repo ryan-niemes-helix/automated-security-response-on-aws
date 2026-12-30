@@ -73,50 +73,54 @@ export class Trigger extends Construct {
 
     const preProcessorQueue = Queue.fromQueueArn(this, 'preProcessorQueue', props.targetArn) as Queue;
 
-    const asffMultiServiceBranches = [...remediationIdsBy('productArnService')].map(
-      ([productArnService, remediationIds]) => ({
-        SchemaVersion: ['2018-10-08'],
-        ProductArn: [{ suffix: reservedProductArnSuffix(productArnService) }],
-        Resources: { Type: autoTriggerResourceTypes(remediationIds) },
-      }),
-    );
-    const multiServiceArnSuffixes = [...remediationIdsBy('productArnService').keys()].map(reservedProductArnSuffix);
-    const ocsfMultiServiceBranches = [...remediationIdsBy('productName')]
-      .filter(([productName]) => OCSF_FINDING_CLASSES[productName])
-      .map(([productName, remediationIds]) => ({
-        ...OCSF_FINDING_CLASSES[productName],
-        metadata: { product: { name: [productName] } },
-        resources: { type: autoTriggerResourceTypes(remediationIds) },
-      }));
+    const enableInspectorIntake = new cdk.CfnParameter(stack, 'EnableInspectorIntake', {
+      type: 'String',
+      description: 'Accept Amazon Inspector finding events into ASR from Security Hub CSPM and Security Hub.',
+      default: 'yes',
+      allowedValues: ['yes', 'no'],
+    });
+    const inspectorIntakeEnabled = new cdk.CfnCondition(stack, 'InspectorIntakeEnabled', {
+      expression: cdk.Fn.conditionEquals(enableInspectorIntake.valueAsString, 'yes'),
+    });
 
+    const asffProducts = remediationIdsBy('productArnService');
+    const ocsfProducts = remediationIdsBy('productName');
+    const multiServiceArnSuffixes = [...asffProducts.keys()].map(reservedProductArnSuffix);
+    const findingBranches = (includeInspector: boolean) => [
+      {
+        // Keep Inspector excluded from this catch-all even when its dedicated branches are disabled.
+        SchemaVersion: ['2018-10-08'],
+        ProductArn: [{ 'anything-but': { suffix: multiServiceArnSuffixes } }],
+      },
+      ...[...asffProducts]
+        .filter(([service]) => includeInspector || service !== 'inspector')
+        .map(([service, remediationIds]) => ({
+          SchemaVersion: ['2018-10-08'],
+          ProductArn: [{ suffix: reservedProductArnSuffix(service) }],
+          Resources: { Type: autoTriggerResourceTypes(remediationIds) },
+        })),
+      {
+        class_name: ['Compliance Finding'],
+        class_uid: [2003],
+        // Security Hub Coverage findings share this class and product prefix but carry no control.
+        compliance: { control: [{ exists: true }] },
+        metadata: { product: { uid: [{ prefix: `arn:${stack.partition}:securityhub` }] } },
+      },
+      ...[...ocsfProducts]
+        .filter(([product]) => OCSF_FINDING_CLASSES[product] && (includeInspector || product !== 'Inspector'))
+        .map(([product, remediationIds]) => ({
+          ...OCSF_FINDING_CLASSES[product],
+          metadata: { product: { name: [product] } },
+          resources: { type: autoTriggerResourceTypes(remediationIds) },
+        })),
+    ];
     const eventPattern: EventPattern = {
       source: ['aws.securityhub'],
       detailType: ['Security Hub Findings - Imported', 'Findings Imported V2'], // Security Hub & Security Hub CSPM
       // Match findings from supported products across ASFF and OCSF schemas
       detail: {
         findings: {
-          $or: [
-            {
-              // ASFF findings except the multi-service products, which are matched per resource type below.
-              SchemaVersion: ['2018-10-08'],
-              ProductArn: [{ 'anything-but': { suffix: multiServiceArnSuffixes } }],
-            },
-            ...asffMultiServiceBranches,
-            {
-              class_name: ['Compliance Finding'], // Security Hub Control Finding (OCSF Schema)
-              class_uid: [2003],
-              // Security Hub Coverage findings share this class and product prefix but carry no control.
-              compliance: {
-                control: [{ exists: true }],
-              },
-              metadata: {
-                product: {
-                  uid: [{ prefix: `arn:${stack.partition}:securityhub` }],
-                },
-              },
-            },
-            ...ocsfMultiServiceBranches,
-          ],
+          $or: cdk.Fn.conditionIf(inspectorIntakeEnabled.logicalId, findingBranches(true), findingBranches(false)),
         },
       },
     };
